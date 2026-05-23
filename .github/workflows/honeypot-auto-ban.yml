@@ -2,36 +2,35 @@ name: Honeypot Auto-Ban
 
 # Bait issue #4998 is a deliberate honeypot for bounty-farming spam. Any non
 # org-member who interacts with it (commenting on the issue, or opening a PR
-# that references it) is auto-blocked from the archestra-ai org and, in the
-# PR case, the PR is closed.
+# that references it) is auto-blocked from the archestra-ai org and, in the PR
+# case, the PR is closed.
 #
-# Org membership and blocking both require a token with admin:org. Set
-# ORG_ADMIN_TOKEN in repo secrets (fine-grained PAT or GitHub App
-# installation token). If the secret is missing, the workflow logs and
-# exits without taking action.
+# PR events are handled through the separate unprivileged "Honeypot PR Capture"
+# workflow. This workflow only receives a PR number from that run, then refetches
+# current PR metadata from GitHub before using the moderation GitHub App token.
 
 on:
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened, edited, reopened]
+  workflow_run:
+    workflows: ["Honeypot PR Capture"]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: honeypot-auto-ban-${{ github.event.issue.number || github.event.pull_request.number || github.ref }}
+  group: honeypot-auto-ban-${{ github.event.issue.number || github.event.workflow_run.id || github.ref }}
   cancel-in-progress: false
 
 env:
   HONEYPOT_ISSUE_NUMBER: "4998"
   ORG_LOGIN: "archestra-ai"
-  # Bot accounts that interact with PRs/issues but aren't org members.
-  # These are never auto-banned even if they touch the honeypot.
-  BOT_ALLOWLIST: '["dependabot[bot]","github-actions[bot]","claude[bot]","copilot[bot]","renovate[bot]","release-please[bot]"]'
+  BOT_ALLOWLIST: '["algora-pbc","dependabot[bot]","github-actions[bot]","claude[bot]","copilot[bot]","renovate[bot]","release-please[bot]"]'
 
 jobs:
   ban-issue-commenter:
     name: Ban honeypot issue commenter
+    # Must match env.HONEYPOT_ISSUE_NUMBER.
     if: >-
       github.event_name == 'issue_comment' &&
       !github.event.issue.pull_request &&
@@ -40,19 +39,18 @@ jobs:
     permissions: {}
 
     steps:
+      - name: Generate moderation token
+        id: generate-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.ARCHESTRA_HONEYPOT_MODERATOR_GITHUB_APP_ID }}
+          private-key: ${{ secrets.ARCHESTRA_HONEYPOT_MODERATOR_GITHUB_APP_PRIVATE_KEY }}
+
       - name: Block commenter if not an org member
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          ORG_ADMIN_TOKEN: ${{ secrets.ORG_ADMIN_TOKEN }}
         with:
-          github-token: ${{ secrets.ORG_ADMIN_TOKEN }}
+          github-token: ${{ steps.generate-token.outputs.token }}
           script: |
-            const adminToken = process.env.ORG_ADMIN_TOKEN;
-            if (!adminToken) {
-              core.setFailed('ORG_ADMIN_TOKEN secret is not set; cannot check membership or block users.');
-              return;
-            }
-
             const org = process.env.ORG_LOGIN;
             const allowlist = new Set(JSON.parse(process.env.BOT_ALLOWLIST));
             const commenter = context.payload.comment.user.login;
@@ -91,35 +89,64 @@ jobs:
 
   ban-pr-author:
     name: Ban honeypot PR author and close PR
-    if: github.event_name == 'pull_request_target'
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions: {}
+    permissions:
+      actions: read # download the PR number artifact from Honeypot PR Capture
 
     steps:
+      - name: Download PR number artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: honeypot-pr-number
+          path: /tmp/honeypot-pr
+
+      - name: Read PR number
+        id: pr
+        run: |
+          set -euo pipefail
+
+          PR_NUMBER=$(tr -dc '0-9' < /tmp/honeypot-pr/pr-number.txt)
+          if [ -z "$PR_NUMBER" ]; then
+            echo "::error::Missing PR number artifact"
+            exit 1
+          fi
+
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Generate moderation token
+        id: generate-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.ARCHESTRA_HONEYPOT_MODERATOR_GITHUB_APP_ID }}
+          private-key: ${{ secrets.ARCHESTRA_HONEYPOT_MODERATOR_GITHUB_APP_PRIVATE_KEY }}
+
       - name: Block PR author and close PR if it references the honeypot
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          ORG_ADMIN_TOKEN: ${{ secrets.ORG_ADMIN_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         with:
-          github-token: ${{ secrets.ORG_ADMIN_TOKEN }}
+          github-token: ${{ steps.generate-token.outputs.token }}
           script: |
-            const adminToken = process.env.ORG_ADMIN_TOKEN;
-            if (!adminToken) {
-              core.setFailed('ORG_ADMIN_TOKEN secret is not set; cannot check membership, block users, or close PRs.');
-              return;
-            }
-
             const honeypotIssueNumber = Number(process.env.HONEYPOT_ISSUE_NUMBER);
             const org = process.env.ORG_LOGIN;
             const allowlist = new Set(JSON.parse(process.env.BOT_ALLOWLIST));
+            const pull_number = Number(process.env.PR_NUMBER);
 
-            const pr = context.payload.pull_request;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number,
+            });
+
             const title = pr.title || '';
             const body = pr.body || '';
             const haystack = `${title}\n${body}`;
 
-            // Match #<num> only when <num> equals the honeypot number and is not part of a longer
-            // run of digits (so #49980 won't match #4998).
             const pattern = new RegExp(`(^|[^A-Za-z0-9_])#${honeypotIssueNumber}(?![0-9])`);
             if (!pattern.test(haystack)) {
               core.info(`PR #${pr.number} does not reference honeypot issue #${honeypotIssueNumber}.`);
@@ -143,6 +170,12 @@ jobs:
             core.warning(`Honeypot tripped by PR #${pr.number} from ${author}; blocking and closing.`);
 
             try {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body: 'Closed by automated moderation.',
+              });
               await github.rest.pulls.update({
                 owner: context.repo.owner,
                 repo: context.repo.repo,

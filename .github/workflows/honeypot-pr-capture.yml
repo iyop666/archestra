@@ -1,0 +1,33 @@
+name: Honeypot PR Capture
+
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+
+permissions: {}
+
+concurrency:
+  group: honeypot-pr-capture-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  capture-pr-number:
+    name: Capture PR number
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions: {}
+
+    steps:
+      - name: Write PR number
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/honeypot-pr
+          printf '%s' '${{ github.event.pull_request.number }}' > /tmp/honeypot-pr/pr-number.txt
+
+      - name: Upload PR number
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: honeypot-pr-number
+          path: /tmp/honeypot-pr/pr-number.txt
+          if-no-files-found: error
+          retention-days: 1
